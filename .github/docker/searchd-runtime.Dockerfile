@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 
-ARG BUILDER_IMAGE=manticoresearch/external_toolchain:clang16_cmake3263
+ARG BUILDER_IMAGE=manticoresearch/external_toolchain:vcpkg331_20260310
 ARG BASE_IMAGE=manticoresearch/manticore:28.4.4
 
 FROM ${BUILDER_IMAGE} AS builder
@@ -12,7 +12,7 @@ ARG DISTR=jammy
 ARG MANTICORE_VERSION=28.4.4
 ARG MCL_LOCAL_RUNTIME=0
 ARG BOOST_URL_KEY=boost_nov22
-ARG SYSROOT_URL_KEY=sysroot_linux_aaa41
+ARG SYSROOT_URL_KEY=roots_nov22
 ARG SYSROOT_URL=https://repo.manticoresearch.com/repository/sysroots
 
 ENV CI_PROJECT_DIR=/manticore \
