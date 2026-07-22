@@ -6060,6 +6060,9 @@ public:
 			return false;
 		}
 
+		if ( m_sSentence.IsEmpty() )
+			m_sSentence = sSentence;
+
 		int iWords = tReq.GetInt();
 		const int iMinSuggestReplyWordBytes = 4 * (int)sizeof ( int );
 		if ( iWords<0 || iWords>tReq.HasBytes()/iMinSuggestReplyWordBytes )
@@ -6075,13 +6078,10 @@ public:
 			return false;
 		}
 
-		CSphVector<SuggestWord_t> dWords;
-		CSphVector<BYTE> dBuf;
-		dWords.Reserve ( iWords );
-
+		m_tRes.m_dMatched.Resize ( iOff + iWords );
 		for ( int i=0; i<iWords; i++ )
 		{
-			SuggestWord_t tWord;
+			SuggestWord_t & tWord = m_tRes.m_dMatched[iOff + i];
 			tWord.m_iDistance = tReq.GetInt();
 			tWord.m_iDocs = tReq.GetInt();
 			tWord.m_iFoundDocs = tReq.GetInt();
@@ -6093,9 +6093,9 @@ public:
 				return false;
 			}
 
-			tWord.m_iNameOff = dBuf.GetLength();
-			tWord.m_iLen = iWordLen;
-			BYTE * pDst = dBuf.AddN ( iWordLen + 1 );
+			tWord.m_iNameOff = m_tRes.m_dBuf.GetLength();
+			tWord.m_iLen = iWordLen + 1;
+			BYTE * pDst = m_tRes.m_dBuf.AddN ( iWordLen + 1 );
 			if ( !tReq.GetBytes ( pDst, iWordLen ) )
 			{
 				tAgent.m_sFailure.SetSprintf ( "invalid or truncated remote reply: %s", tReq.GetErrorMessage().cstr() );
@@ -6103,28 +6103,8 @@ public:
 			}
 			pDst[iWordLen] = '\0';
 			tWord.m_iNameHash = sphCRC32 ( pDst, iWordLen );
-			dWords.Add ( tWord );
 		}
 
-		if ( m_sSentence.IsEmpty() )
-			m_sSentence = sSentence;
-
-		if ( dBuf.GetLength()>INT_MAX-m_tRes.m_dBuf.GetLength() )
-		{
-			tAgent.m_sFailure.SetSprintf ( "invalid or truncated remote reply: suggest buffer overflow %d", dBuf.GetLength() );
-			return false;
-		}
-
-		int iBufOff = m_tRes.m_dBuf.GetLength();
-		m_tRes.m_dMatched.Reserve ( iOff + dWords.GetLength() );
-		for ( const SuggestWord_t & tWord : dWords )
-		{
-			SuggestWord_t & tDstWord = m_tRes.m_dMatched.Add();
-			tDstWord = tWord;
-			tDstWord.m_iNameOff += iBufOff;
-		}
-
-		m_tRes.m_dBuf.Append ( dBuf );
 		return true;
 	}
 	SuggestResultSet_t & m_tRes;
