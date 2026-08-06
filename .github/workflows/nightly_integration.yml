@@ -2,8 +2,6 @@ name: Nightly integration tests
 run-name: 🌙 Nightly integration tests ${{ github.sha }}
 
 on:
-  schedule:
-    - cron: '00 20 * * *'
   workflow_dispatch:
   pull_request:
     branches: [ main ]

@@ -9,9 +9,8 @@ on:
         required: false
         type: string
       manticore_version:
-        description: Version string embedded into searchd --version.
-        required: true
-        default: 28.4.4
+        description: Version string embedded into searchd --version. Empty value uses the nearest source tag.
+        required: false
         type: string
       base_image:
         description: Base runtime image used for final Manticore, balancer and worker images.
@@ -54,6 +53,13 @@ jobs:
     env:
       HARBOR_USERNAME: ${{ secrets.HARBOR_USERNAME }}
       HARBOR_PASSWORD: ${{ secrets.HARBOR_PASSWORD }}
+      INPUT_BASE_IMAGE: ${{ inputs.base_image }}
+      INPUT_HARBOR_IMAGE: ${{ inputs.harbor_image }}
+      INPUT_HELM_REF: ${{ inputs.helm_ref }}
+      INPUT_IMAGE_TAG: ${{ inputs.image_tag }}
+      INPUT_MANTICORE_VERSION: ${{ inputs.manticore_version }}
+      INPUT_PUBLISH_GHCR: ${{ inputs.publish_ghcr }}
+      INPUT_PUBLISH_HARBOR: ${{ inputs.publish_harbor }}
     steps:
       - name: Checkout Manticore
         uses: actions/checkout@v5
@@ -81,9 +87,32 @@ jobs:
           }
 
           short_sha="$(git rev-parse --short=7 HEAD)"
-          tag="${{ inputs.image_tag }}"
+          manticore_version="${INPUT_MANTICORE_VERSION}"
+          if [[ -z "$manticore_version" ]]; then
+            manticore_version="$(
+              git describe --tags --abbrev=0 --match '[0-9]*' 2>/dev/null ||
+              git describe --tags --abbrev=0 --match 'release-*'
+            )"
+            manticore_version="${manticore_version#release-}"
+          fi
+          manticore_version="$(sanitize_tag "$manticore_version")"
+          if [[ -z "$manticore_version" ]]; then
+            echo "Resolved Manticore version is empty" >&2
+            exit 1
+          fi
+
+          base_image="${INPUT_BASE_IMAGE}"
+          harbor_image="${INPUT_HARBOR_IMAGE}"
+          for image_ref in "$base_image" "$harbor_image"; do
+            if ! [[ "$image_ref" =~ ^[a-zA-Z0-9._:/-]+$ ]]; then
+              echo "Invalid image reference: $image_ref" >&2
+              exit 1
+            fi
+          done
+
+          tag="${INPUT_IMAGE_TAG}"
           if [[ -z "$tag" ]]; then
-            tag="${{ inputs.manticore_version }}-pconn-${short_sha}"
+            tag="${manticore_version}-pconn-${short_sha}"
           fi
           tag="$(sanitize_tag "$tag")"
           if [[ -z "$tag" ]]; then
@@ -93,16 +122,18 @@ jobs:
 
           echo "tag=${tag}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${short_sha}" >> "$GITHUB_OUTPUT"
+          echo "manticore_version=${manticore_version}" >> "$GITHUB_OUTPUT"
+          echo "base_image=${base_image}" >> "$GITHUB_OUTPUT"
           echo "ghcr_image=ghcr.io/${{ github.repository_owner }}/manticoresearch" >> "$GITHUB_OUTPUT"
-          echo "harbor_image=${{ inputs.harbor_image }}" >> "$GITHUB_OUTPUT"
+          echo "harbor_image=${harbor_image}" >> "$GITHUB_OUTPUT"
 
           {
             echo "### Image metadata"
             echo "* Tag: \`${tag}\`"
             echo "* Commit: \`${GITHUB_SHA}\`"
-            echo "* Version: \`${{ inputs.manticore_version }}\`"
-            echo "* Base image: \`${{ inputs.base_image }}\`"
-            echo "* Helm ref: \`${{ inputs.helm_ref }}\`"
+            echo "* Version: \`${manticore_version}\`"
+            echo "* Base image: \`${base_image}\`"
+            echo "* Helm ref: \`${INPUT_HELM_REF}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Login to GHCR
@@ -119,12 +150,16 @@ jobs:
             echo "HARBOR_USERNAME and HARBOR_PASSWORD secrets are required when publish_harbor=true" >&2
             exit 1
           fi
-          harbor_registry="${{ inputs.harbor_image }}"
+          harbor_registry="${INPUT_HARBOR_IMAGE}"
           harbor_registry="${harbor_registry%%/*}"
           echo "${HARBOR_PASSWORD}" | docker login "$harbor_registry" -u "${HARBOR_USERNAME}" --password-stdin
 
       - name: Build Manticore runtime image
         shell: bash
+        env:
+          BASE_IMAGE: ${{ steps.meta.outputs.base_image }}
+          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
+          MANTICORE_VERSION: ${{ steps.meta.outputs.manticore_version }}
         run: |
           set -euo pipefail
           docker buildx build \
@@ -132,14 +167,14 @@ jobs:
             --platform linux/amd64 \
             --load \
             --file .github/docker/searchd-runtime.Dockerfile \
-            --build-arg BASE_IMAGE="${{ inputs.base_image }}" \
-            --build-arg MANTICORE_VERSION="${{ inputs.manticore_version }}" \
+            --build-arg BASE_IMAGE="${BASE_IMAGE}" \
+            --build-arg MANTICORE_VERSION="${MANTICORE_VERSION}" \
             --build-arg GITHUB_REPOSITORY="${{ github.repository }}" \
             --build-arg GITHUB_SHA="${{ github.sha }}" \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --label "org.opencontainers.image.version=${{ inputs.manticore_version }}" \
-            --tag "local/manticoresearch:${{ steps.meta.outputs.tag }}" \
+            --label "org.opencontainers.image.version=${MANTICORE_VERSION}" \
+            --tag "local/manticoresearch:${IMAGE_TAG}" \
             .
 
       - name: Smoke test runtime image
@@ -148,9 +183,11 @@ jobs:
 
       - name: Prepare Helm wrapper sources
         shell: bash
+        env:
+          BASE_IMAGE: ${{ steps.meta.outputs.base_image }}
         run: |
           set -euo pipefail
-          git clone --depth 1 --branch "${{ inputs.helm_ref }}" https://github.com/sweet-tv/manticoresearch-helm.git /tmp/manticoresearch-helm
+          git clone --depth 1 --branch "${INPUT_HELM_REF}" https://github.com/sweet-tv/manticoresearch-helm.git /tmp/manticoresearch-helm
 
           container_id="$(docker create "local/manticoresearch:${{ steps.meta.outputs.tag }}")"
           trap 'docker rm -f "${container_id}" >/dev/null 2>&1 || true' EXIT
@@ -158,7 +195,7 @@ jobs:
           for component in manticore-balancer manticore-worker; do
             src="/tmp/manticoresearch-helm/sources/${component}"
             docker cp "${container_id}:/usr/bin/searchd" "${src}/searchd.patched"
-            awk -v base_image="${{ inputs.base_image }}" '
+            awk -v base_image="${BASE_IMAGE}" '
               BEGIN { replaced = 0 }
               /^FROM / && replaced == 0 {
                 print "FROM " base_image
@@ -178,9 +215,12 @@ jobs:
 
       - name: Build Helm wrapper images
         shell: bash
+        env:
+          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
+          MANTICORE_VERSION: ${{ steps.meta.outputs.manticore_version }}
         run: |
           set -euo pipefail
-          tag="${{ steps.meta.outputs.tag }}"
+          tag="${IMAGE_TAG}"
 
           docker buildx build \
             --progress=plain \
@@ -189,7 +229,7 @@ jobs:
             --file /tmp/manticoresearch-helm/sources/manticore-balancer/Dockerfile.runtime \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --label "org.opencontainers.image.version=${{ inputs.manticore_version }}" \
+            --label "org.opencontainers.image.version=${MANTICORE_VERSION}" \
             --tag "local/manticoresearch:${tag}-balancer" \
             /tmp/manticoresearch-helm/sources/manticore-balancer
 
@@ -200,7 +240,7 @@ jobs:
             --file /tmp/manticoresearch-helm/sources/manticore-worker/Dockerfile.runtime \
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.revision=${{ github.sha }}" \
-            --label "org.opencontainers.image.version=${{ inputs.manticore_version }}" \
+            --label "org.opencontainers.image.version=${MANTICORE_VERSION}" \
             --tag "local/manticoresearch:${tag}-worker" \
             /tmp/manticoresearch-helm/sources/manticore-worker
 
@@ -213,9 +253,13 @@ jobs:
 
       - name: Push images
         shell: bash
+        env:
+          GHCR_IMAGE: ${{ steps.meta.outputs.ghcr_image }}
+          HARBOR_IMAGE: ${{ steps.meta.outputs.harbor_image }}
+          IMAGE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          tag="${{ steps.meta.outputs.tag }}"
+          tag="${IMAGE_TAG}"
 
           push_one() {
             local local_image=$1
@@ -225,15 +269,15 @@ jobs:
             echo "* Pushed \`${remote_image}\`" >> "$GITHUB_STEP_SUMMARY"
           }
 
-          if [[ "${{ inputs.publish_ghcr }}" == "true" ]]; then
-            ghcr_image="${{ steps.meta.outputs.ghcr_image }}"
+          if [[ "${INPUT_PUBLISH_GHCR}" == "true" ]]; then
+            ghcr_image="${GHCR_IMAGE}"
             push_one "local/manticoresearch:${tag}" "${ghcr_image}:${tag}"
             push_one "local/manticoresearch:${tag}-balancer" "${ghcr_image}:${tag}-balancer"
             push_one "local/manticoresearch:${tag}-worker" "${ghcr_image}:${tag}-worker"
           fi
 
-          if [[ "${{ inputs.publish_harbor }}" == "true" ]]; then
-            harbor_image="${{ steps.meta.outputs.harbor_image }}"
+          if [[ "${INPUT_PUBLISH_HARBOR}" == "true" ]]; then
+            harbor_image="${HARBOR_IMAGE}"
             push_one "local/manticoresearch:${tag}" "${harbor_image}:${tag}"
             push_one "local/manticoresearch:${tag}-balancer" "${harbor_image}:${tag}-balancer"
             push_one "local/manticoresearch:${tag}-worker" "${harbor_image}:${tag}-worker"
