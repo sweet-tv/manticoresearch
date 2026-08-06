@@ -3922,4 +3922,3 @@ bool sphNBSockEof ( int iSock )
 		return true;
 	return false;
 }
-
